@@ -1,7 +1,3 @@
-这是一个可以直接用在 GitHub 仓库 README.md 里的项目简介，语气偏开源项目风格，把你要表达的几个点都自然地融进去了：
-
----
-
 Chameleon Ultra GUI · 中文增强版
 
 基于开源项目 ChameleonUltraGUI 二次开发的手机端图形化驱动程序增强版，专为 Chameleon Ultra / Chameleon Lite 硬件设计，在保留原版跨平台连接能力的基础上，针对中文用户和解卡操作做了三项实质性改进。
