@@ -1,0 +1,236 @@
+diff --git a/lib/bridge/chameleon.dart b/lib/bridge/chameleon.dart
+index 5475e9a..cfc58e2 100644
+--- a/lib/bridge/chameleon.dart
++++ b/lib/bridge/chameleon.dart
+@@ -24,7 +24,20 @@ class ChameleonCommunicator {
+   List<ChameleonMessage> messageQueue = [];
+   List<int> commandQueue = [];
+   // The protocol has no request IDs: consume a late reply before reusing its command.
+-  final Set<int> _timedOutCommands = {};
++  // 注意：加 TTL。旧实现里一次超时会把该命令永久拉黑，直到重连才恢复——
++  // 表现就是「蓝牙连着、硬件正常，但一直提示检测不到卡片」。
++  final Map<int, DateTime> _timedOutCommands = {};
++  static const Duration _timedOutCommandTtl = Duration(seconds: 5);
++
++  bool _hasFreshTimeout(int command) {
++    final at = _timedOutCommands[command];
++    if (at == null) return false;
++    if (DateTime.now().difference(at) > _timedOutCommandTtl) {
++      _timedOutCommands.remove(command);
++      return false;
++    }
++    return true;
++  }
+ 
+   final Logger log;
+ 
+@@ -74,57 +87,96 @@ class ChameleonCommunicator {
+     return frame;
+   }
+ 
+-  Future<void> onSerialMessage(List<int> message) async {
+-    log.t("Received: ${bytesToHex(Uint8List.fromList(message))}");
++  /// 把一个字节喂进帧解析状态机；凑齐一帧返回 true。
++  bool _feedByte(int byte) {
++    dataBuffer.add(byte);
+ 
+-    for (var byte in message) {
+-      dataBuffer.add(byte);
+-
+-      if (dataPosition < 2) {
+-        // start of frame
+-        if (dataPosition == 0) {
+-          if (dataBuffer[dataPosition] != dataFrameSof) {
+-            throw ('Data frame no sof byte.');
+-          }
+-        } else {
+-          if (dataBuffer[dataPosition] != lrcCalc(dataBuffer.sublist(0, 1))) {
+-            throw ('Data frame sof lrc error.');
+-          }
+-        }
+-      } else if (dataPosition == 8) {
+-        // frame head lrc
+-        if (dataBuffer[dataPosition] != lrcCalc(dataBuffer.sublist(0, 8))) {
+-          throw ('Data frame head lrc error.');
++    if (dataPosition < 2) {
++      // start of frame
++      if (dataPosition == 0) {
++        if (dataBuffer[dataPosition] != dataFrameSof) {
++          throw ('Data frame no sof byte.');
+         }
+-        // frame head complete, cache info
+-        dataCmd = _toInt16BE(Uint8List.fromList(dataBuffer.sublist(2, 4)));
+-        dataStatus = _toInt16BE(Uint8List.fromList(dataBuffer.sublist(4, 6)));
+-        dataLength = _toInt16BE(Uint8List.fromList(dataBuffer.sublist(6, 8)));
+-        if (dataLength > dataMaxLength) {
+-          throw ('Data frame data length too than of max.');
++      } else {
++        if (dataBuffer[dataPosition] != lrcCalc(dataBuffer.sublist(0, 1))) {
++          throw ('Data frame sof lrc error.');
+         }
+-      } else if (dataPosition == (8 + dataLength + 1)) {
+-        if (dataBuffer[dataPosition] ==
+-            lrcCalc(dataBuffer.sublist(0, dataBuffer.length - 1))) {
+-          var dataResponse = dataBuffer.sublist(9, 9 + dataLength);
+-          var message = ChameleonMessage(
+-              command: dataCmd,
+-              status: dataStatus,
+-              data: Uint8List.fromList(dataResponse));
+-          log.d(
+-              "Received message: command = ${message.command}, status = ${message.status}, data = ${bytesToHex(message.data)}");
+-          dataPosition = 0;
+-          dataBuffer = [];
+-          if (!_timedOutCommands.remove(message.command)) {
+-            messageQueue.add(message);
+-          }
+-          return;
+-        } else {
+-          throw ('Data frame finally lrc error.');
++      }
++    } else if (dataPosition == 8) {
++      // frame head lrc
++      if (dataBuffer[dataPosition] != lrcCalc(dataBuffer.sublist(0, 8))) {
++        throw ('Data frame head lrc error.');
++      }
++      dataCmd = _toInt16BE(Uint8List.fromList(dataBuffer.sublist(2, 4)));
++      dataStatus = _toInt16BE(Uint8List.fromList(dataBuffer.sublist(4, 6)));
++      dataLength = _toInt16BE(Uint8List.fromList(dataBuffer.sublist(6, 8)));
++      if (dataLength > dataMaxLength) {
++        throw ('Data frame data length too than of max.');
++      }
++    } else if (dataPosition == (8 + dataLength + 1)) {
++      if (dataBuffer[dataPosition] ==
++          lrcCalc(dataBuffer.sublist(0, dataBuffer.length - 1))) {
++        var dataResponse = dataBuffer.sublist(9, 9 + dataLength);
++        var parsed = ChameleonMessage(
++            command: dataCmd,
++            status: dataStatus,
++            data: Uint8List.fromList(dataResponse));
++        log.d(
++            "Received message: command = ${parsed.command}, status = ${parsed.status}, data = ${bytesToHex(parsed.data)}");
++        dataPosition = 0;
++        dataBuffer = [];
++        if (_timedOutCommands.remove(parsed.command) == null) {
++          messageQueue.add(parsed);
+         }
++        return true;
++      } else {
++        throw ('Data frame finally lrc error.');
+       }
++    }
++
++    dataPosition += 1;
++    return false;
++  }
+ 
+-      dataPosition += 1;
++  /// 丢弃半截帧，重新对齐到下一个 SOF。
++  void _resetParser() {
++    dataBuffer = [];
++    dataPosition = 0;
++    _lastFrameByteAt = null;
++  }
++
++  DateTime? _lastFrameByteAt;
++
++  Future<void> onSerialMessage(List<int> message) async {
++    log.t("Received: ${bytesToHex(Uint8List.fromList(message))}");
++
++    // 半截帧超时保护：蓝牙丢一个字节时，帧永远凑不齐，
++    // 后面所有帧的字节都会被当成这一帧的续包吃掉 ——
++    // 表现就是「设备没掉线，但之后所有命令都超时/扫不到卡」。
++    final now = DateTime.now();
++    if (dataPosition > 0 &&
++        _lastFrameByteAt != null &&
++        now.difference(_lastFrameByteAt!) > const Duration(milliseconds: 500)) {
++      log.w("Stale partial frame dropped (pos=$dataPosition), resyncing");
++      _resetParser();
++    }
++    _lastFrameByteAt = now;
++
++    for (var byte in message) {
++      _lastFrameByteAt = DateTime.now();
++      try {
++        _feedByte(byte);
++      } catch (e) {
++        // 蓝牙链路丢字节/串包时会出现坏帧。旧实现直接 throw，
++        // dataPosition 不复位 → 解析器永久错位，之后所有命令都超时。
++        // 这里丢弃当前半帧并重新同步，后续正常帧仍能解析。
++        log.w("Frame sync error ($e), resyncing");
++        _resetParser();
++        // 出错的那个字节可能正是下一帧的帧头，重试一次
++        try {
++          _feedByte(byte);
++        } catch (_) {}
++      }
+     }
+   }
+ 
+@@ -173,7 +225,13 @@ class ChameleonCommunicator {
+       }
+       await asyncSleep(1);
+     }
+-    if (_timedOutCommands.contains(command)) {
++    // 发新命令前丢弃上一条残留的半截帧：上一轮交互已经结束，
++    // 留着它只会把这一条的回包当成续包吃掉。
++    if (dataPosition > 0) {
++      log.w("Discarding stale partial frame before command $command");
++      _resetParser();
++    }
++    if (_hasFreshTimeout(command)) {
+       throw StateError(
+           'Command $command has an outstanding timed-out reply. Wait for it or reconnect before retrying.');
+     }
+@@ -195,7 +253,10 @@ class ChameleonCommunicator {
+         final index = messageQueue.indexWhere((m) => m.command == command);
+         if (index != -1) return messageQueue.removeAt(index);
+         if (DateTime.now().difference(sentAt) > timeout) {
+-          _timedOutCommands.add(command);
++          _timedOutCommands[command] = DateTime.now();
++          // 超时基本意味着回包丢了或帧错位：顺手清掉半截帧，
++          // 避免下一条命令踩到残留数据。
++          _resetParser();
+           throw TimeoutException('Waiting for response for command $command');
+         }
+         await asyncSleep(1);
+@@ -248,19 +309,29 @@ class ChameleonCommunicator {
+   Future<CardData?> scan14443aTag() async {
+     var resp = await sendCmd(ChameleonCommand.scan14ATag);
+ 
+-    if (resp!.data.isNotEmpty) {
+-      int uidLength = resp.data[0];
+-      int atsLength = resp.data[uidLength + 4];
+-      return CardData(
+-        uid: resp.data.sublist(1, uidLength + 1),
+-        atqa: Uint8List.fromList(
+-            resp.data.sublist(uidLength + 1, uidLength + 3).reversed.toList()),
+-        sak: resp.data[uidLength + 3],
+-        ats: resp.data.sublist(uidLength + 5, uidLength + 5 + atsLength),
+-      );
+-    } else {
++    if (resp == null || resp.data.isEmpty) {
+       return null;
+     }
++
++    // 防御畸形回包：以前直接按下标取值，遇到短包会抛 RangeError，
++    // 上层只能当「没卡」处理，看起来就像硬件没响应。
++    final data = resp.data;
++    final uidLength = data[0];
++    if (uidLength == 0 || data.length < uidLength + 5) {
++      return null;
++    }
++    final atsLength = data[uidLength + 4];
++    if (atsLength < 0 || data.length < uidLength + 5 + atsLength) {
++      return null;
++    }
++
++    return CardData(
++      uid: data.sublist(1, uidLength + 1),
++      atqa: Uint8List.fromList(
++          data.sublist(uidLength + 1, uidLength + 3).reversed.toList()),
++      sak: data[uidLength + 3],
++      ats: data.sublist(uidLength + 5, uidLength + 5 + atsLength),
++    );
+   }
+ 
+   Future<bool> detectMf1Support() async {

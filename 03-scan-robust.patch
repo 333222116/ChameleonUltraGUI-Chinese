@@ -1,0 +1,114 @@
+diff --git a/lib/helpers/card_scan.dart b/lib/helpers/card_scan.dart
+new file mode 100644
+index 0000000..73a7e74
+--- /dev/null
++++ b/lib/helpers/card_scan.dart
+@@ -0,0 +1,81 @@
++import 'dart:async';
++
++import 'package:chameleonultragui/bridge/chameleon.dart';
++import 'package:chameleonultragui/helpers/definitions.dart';
++
++enum CardScanFailure {
++  none,
++
++  /// 扫描命令成功返回，但附近确实没有卡
++  noCard,
++
++  /// 设备处于模拟（卡）模式，射频前端不工作
++  notReaderMode,
++
++  /// 命令超时 / 链路异常
++  commandError,
++}
++
++class CardScanResult {
++  final CardData? card;
++  final CardScanFailure failure;
++
++  const CardScanResult(this.card, this.failure);
++
++  bool get isFound => card != null;
++}
++
++/// 健壮的 14443-A 扫描。
++///
++/// 解决「硬件正常但提示检测不到卡片」的几类真实原因：
++///  1. 设备停留在模拟模式 —— 每次重试前重新确认并切回读卡模式；
++///  2. 蓝牙单次命令抖动/超时 —— 每条命令都有独立超时，失败即重试；
++///  3. 卡到位太慢 —— 分多次短扫描而不是一次长等待，卡一贴上就能命中；
++///  4. 链路里残留的上一条命令还没收尾 —— 重试之间留出间隔。
++Future<CardScanResult> scanCardRobust(
++  ChameleonCommunicator communicator, {
++  int attempts = 8,
++  Duration delay = const Duration(milliseconds: 350),
++}) async {
++  CardScanFailure failure = CardScanFailure.noCard;
++
++  for (var attempt = 0; attempt < attempts; attempt++) {
++    try {
++      // 1) 读卡模式确认（超时按「未知」处理，继续尝试扫描）
++      bool readerMode = true;
++      try {
++        readerMode = await communicator
++            .isReaderDeviceMode()
++            .timeout(const Duration(seconds: 3));
++      } on TimeoutException {
++        readerMode = false;
++      }
++
++      if (!readerMode) {
++        failure = CardScanFailure.notReaderMode;
++        await communicator
++            .setReaderDeviceMode(true)
++            .timeout(const Duration(seconds: 3));
++        await Future<void>.delayed(const Duration(milliseconds: 200));
++      }
++
++      // 2) 单次扫描，带超时
++      final card = await communicator
++          .scan14443aTag()
++          .timeout(const Duration(seconds: 4));
++
++      if (card != null) {
++        return CardScanResult(card, CardScanFailure.none);
++      }
++      failure = CardScanFailure.noCard;
++    } on TimeoutException {
++      failure = CardScanFailure.commandError;
++    } catch (_) {
++      failure = CardScanFailure.commandError;
++    }
++
++    await Future<void>.delayed(delay);
++  }
++
++  return CardScanResult(null, failure);
++}
+diff --git a/lib/helpers/general.dart b/lib/helpers/general.dart
+index 02fe335..0be37c3 100644
+--- a/lib/helpers/general.dart
++++ b/lib/helpers/general.dart
+@@ -3,6 +3,7 @@ import 'dart:io';
+ import 'dart:typed_data';
+ import 'package:chameleonultragui/connector/serial_abstract.dart';
+ import 'package:chameleonultragui/gui/page/read_card.dart';
++import 'package:chameleonultragui/helpers/card_scan.dart';
+ import 'package:chameleonultragui/helpers/definitions.dart';
+ import 'package:chameleonultragui/helpers/mifare_classic/general.dart';
+ import 'package:chameleonultragui/helpers/mifare_ultralight/general.dart';
+@@ -633,11 +634,9 @@ Future<(HFCardInfo, MifareClassicInfo, MifareUltralightInfo)> readHFInfo(
+   MifareClassicInfo mfcInfo = MifareClassicInfo();
+   MifareUltralightInfo mfuInfo = MifareUltralightInfo();
+ 
+-  if (!await appState.communicator!.isReaderDeviceMode()) {
+-    await appState.communicator!.setReaderDeviceMode(true);
+-  }
+-
+-  CardData? card = await appState.communicator!.scan14443aTag();
++  // 抢在扫描前切读卡模式，并用带重试的扫描（蓝牙抖动/设备停在模拟模式都能自愈）
++  final scan = await scanCardRobust(appState.communicator!);
++  final card = scan.card;
+ 
+   if (card == null) {
+     hfInfo.cardExist = false;

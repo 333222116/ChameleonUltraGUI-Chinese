@@ -1,0 +1,181 @@
+diff --git a/lib/gui/component/key_check_marks.dart b/lib/gui/component/key_check_marks.dart
+index 1847991..b5f25ff 100644
+--- a/lib/gui/component/key_check_marks.dart
++++ b/lib/gui/component/key_check_marks.dart
+@@ -155,22 +155,14 @@ class _KeyCheckMarksState extends State<KeyCheckMarks> {
+   List<Widget> buildCheckmarkRow(int checkmarkIndex, int count) {
+     return [
+       const SizedBox(height: 8),
+-      LayoutBuilder(
+-        builder: (context, constraints) {
+-          double maxWidth = constraints.maxWidth;
+-
+-          double requiredWidth =
+-              (count * (widget.checkmarkSize + 4)) + 30; // Rough estimate
+-
+-          double scaleFactor = requiredWidth > maxWidth
+-              ? maxWidth / requiredWidth
+-              : 1.0; // Calculate scale factor
+-
+-          return Transform.scale(
+-            scale: scaleFactor,
+-            child: buildContent(checkmarkIndex, count),
+-          );
+-        },
++      // FittedBox 等比缩小：窄屏下不溢出、不裁切；
++      // 原 LayoutBuilder + Transform.scale 只改绘制尺寸、不改布局尺寸，
++      // 窄屏仍会抛 RenderFlex overflow；且在无界宽度下 scale 可能算成 0，
++      // 整块密钥面板会「消失」——这正是手机端看不到面板的原因之一。
++      FittedBox(
++        fit: BoxFit.scaleDown,
++        alignment: Alignment.center,
++        child: buildContent(checkmarkIndex, count),
+       ),
+       const SizedBox(height: 8),
+     ];
+diff --git a/lib/gui/component/mifare/classic.dart b/lib/gui/component/mifare/classic.dart
+index 1702dcf..2a93e67 100644
+--- a/lib/gui/component/mifare/classic.dart
++++ b/lib/gui/component/mifare/classic.dart
+@@ -39,6 +39,7 @@ class MifareClassicHelper extends StatefulWidget {
+ class CardReaderState extends State<MifareClassicHelper> {
+   String dumpName = "";
+   bool skipDefaultDictionary = false;
++  bool _keepAwake = false;
+ 
+   Future<void> exportFoundKeys() async {
+     await showDialog(
+@@ -90,8 +91,9 @@ class CardReaderState extends State<MifareClassicHelper> {
+     var localizations = AppLocalizations.of(context)!;
+     final isSmallScreen = screenSize.width < 800;
+ 
+-    double checkmarkFontSize = isSmallScreen ? 12 : 16;
+-    double checkmarkSize = isSmallScreen ? 16 : 20;
++    // 手机上反而要更大的可点区域：16dp 的格子手指根本点不准
++    double checkmarkFontSize = isSmallScreen ? 13 : 16;
++    double checkmarkSize = isSmallScreen ? 24 : 20;
+     int checkmarkPerRow = (screenSize.width < 600) ? 8 : 16;
+ 
+     var appState = context.watch<ChameleonGUIState>();
+@@ -102,12 +104,16 @@ class CardReaderState extends State<MifareClassicHelper> {
+     widget.mfcInfo.recovery?.selectedDictionary ??=
+         widget.mfcInfo.recovery?.dictionaries[0];
+ 
+-    WakelockPlus.toggle(
+-        enable: [
++    // 只在状态真正切换时调平台通道，避免每帧都发 wakelock 命令（这是真实的卡顿来源）
++    final shouldKeepAwake = [
+       MifareClassicState.checkKeysOngoing,
+       MifareClassicState.recoveryOngoing,
+       MifareClassicState.dumpOngoing
+-    ].contains(widget.mfcInfo.state));
++    ].contains(widget.mfcInfo.state);
++    if (shouldKeepAwake != _keepAwake) {
++      _keepAwake = shouldKeepAwake;
++      WakelockPlus.toggle(enable: shouldKeepAwake);
++    }
+ 
+     return Column(children: [
+       const SizedBox(height: 16),
+@@ -120,23 +126,22 @@ class CardReaderState extends State<MifareClassicHelper> {
+         ),
+       ),
+       if (widget.mfcInfo.recovery != null) ...[
+-        Row(
+-          children: [
+-            const Spacer(),
+-            KeyCheckMarks(
+-                checkMarks: widget.mfcInfo.recovery!.checkMarks,
+-                validKeys: widget.mfcInfo.recovery!.validKeys,
+-                fontSize: checkmarkFontSize,
+-                checkmarkSize: checkmarkSize,
+-                checkmarkCount: mfClassicGetSectorCount(widget.mfcInfo.type,
+-                    isEV1: widget.mfcInfo.isEV1),
+-                checkmarkPerRow: checkmarkPerRow,
+-                onCheckmarkChanged: (index, newValue) {
+-                  widget.mfcInfo.recovery!.checkMarks[index] = newValue;
+-                  widget.mfcInfo.recovery!.update();
+-                }),
+-            const Spacer(),
+-          ],
++        // 用 Padding 代替 Row+Spacer：窄屏下 Spacer 会挤压子组件，
++        // 且父级若给出无界宽度会直接抛 RenderFlex 断言，整块不渲染。
++        Padding(
++          padding: const EdgeInsets.symmetric(horizontal: 8),
++          child: KeyCheckMarks(
++              checkMarks: widget.mfcInfo.recovery!.checkMarks,
++              validKeys: widget.mfcInfo.recovery!.validKeys,
++              fontSize: checkmarkFontSize,
++              checkmarkSize: checkmarkSize,
++              checkmarkCount: mfClassicGetSectorCount(widget.mfcInfo.type,
++                  isEV1: widget.mfcInfo.isEV1),
++              checkmarkPerRow: checkmarkPerRow,
++              onCheckmarkChanged: (index, newValue) {
++                widget.mfcInfo.recovery!.checkMarks[index] = newValue;
++                widget.mfcInfo.recovery!.update();
++              }),
+         ),
+         if (widget.mfcInfo.recovery?.error != "") ...[
+           const SizedBox(height: 16),
+@@ -243,10 +248,10 @@ class CardReaderState extends State<MifareClassicHelper> {
+           Column(children: [
+             if (widget.mfcInfo.state == MifareClassicState.checkKeys)
+               Column(children: [
+-                Align(
+-                    alignment: Alignment.center,
+-                    child: SizedBox(
+-                        width: 275, // WIP: center without this
++                Padding(
++                    padding: const EdgeInsets.symmetric(horizontal: 12),
++                    child: ConstrainedBox(
++                        constraints: const BoxConstraints(maxWidth: 360),
+                         child: CheckboxListTile(
+                           title: Text(localizations.skip_default_dictionary),
+                           value: skipDefaultDictionary,
+@@ -261,13 +266,15 @@ class CardReaderState extends State<MifareClassicHelper> {
+                 Text(localizations.additional_key_dict),
+                 const SizedBox(height: 4),
+                 DropdownButton<String>(
++                  isExpanded: true,
+                   value: widget.mfcInfo.recovery?.selectedDictionary!.id,
+                   items: widget.mfcInfo.recovery?.dictionaries
+                       .map<DropdownMenuItem<String>>((Dictionary dictionary) {
+                     return DropdownMenuItem<String>(
+                       value: dictionary.id,
+                       child: Text(
+-                          "${dictionary.name} (${dictionary.keys.length} ${localizations.keys.toLowerCase()})"),
++                          "${dictionary.name} (${dictionary.keys.length} ${localizations.keys.toLowerCase()})",
++                          overflow: TextOverflow.ellipsis),
+                     );
+                   }).toList(),
+                   onChanged: (String? newValue) {
+diff --git a/lib/gui/page/write_card.dart b/lib/gui/page/write_card.dart
+index c0595fd..8b3a12b 100644
+--- a/lib/gui/page/write_card.dart
++++ b/lib/gui/page/write_card.dart
+@@ -315,7 +315,10 @@ class WriteCardPageState extends State<WriteCardPage> {
+         controlsBuilder: (BuildContext context, ControlsDetails details) {
+           return Column(children: [
+             const SizedBox(height: 8),
+-            Row(
++            // Wrap 代替 Row：手机上按钮多时自动换行，不会横向溢出
++            Wrap(
++              spacing: 8,
++              crossAxisAlignment: WrapCrossAlignment.center,
+               children: createButtonsForStep(details, step),
+             )
+           ]);
+@@ -411,8 +414,11 @@ class WriteCardPageState extends State<WriteCardPage> {
+           Step(
+             title: Text(localizations.write_data_to_magic_card),
+             content: Card(
+-              child: ListTile(
+-                title: (progress == -1)
++              // 不要用 ListTile 承载整块内容：ListTile 按「列表行」布局，
++              // 在手机窄屏下会把密钥面板压扁甚至裁掉，表现为「写入数据」步骤空白。
++              child: Padding(
++                padding: const EdgeInsets.all(12),
++                child: (progress == -1)
+                     ? (helper != null && helper!.isReady())
+                         ? (helper != null &&
+                                 helper!.getFailedBlocks().isNotEmpty)
