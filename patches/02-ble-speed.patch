@@ -1,0 +1,60 @@
+diff --git a/lib/connector/serial_ble.dart b/lib/connector/serial_ble.dart
+index c3f29d6..6e97aac 100644
+--- a/lib/connector/serial_ble.dart
++++ b/lib/connector/serial_ble.dart
+@@ -25,6 +25,8 @@ class BLESerial extends AbstractSerial {
+   StreamSubscription<ConnectionStateUpdate>? connection;
+   Map<String, Chameleon> chameleonMap = {};
+   bool inSearch = false;
++  // 协商后的 ATT MTU；默认 23（BLE 最小值），协商成功后会调大，单次写入能装更多字节
++  int mtu = 23;
+ 
+   BLESerial({required super.log});
+ 
+@@ -220,6 +222,29 @@ class BLESerial extends AbstractSerial {
+               characteristicId: uartRX,
+               deviceId: connectionState.deviceId);
+ 
++          // 蓝牙往返优化：解卡/认证类操作是「一条命令一次往返」的密集场景，
++          // 默认连接间隔（30–50ms）会直接变成速度上限。
++          // 1) 请求高优先级连接（缩短连接间隔）
++          // 2) 请求大 MTU（减少分包/写入次数）
++          // 两者都是尽力而为，失败不影响功能。
++          try {
++            await flutterReactiveBle.requestConnectionPriority(
++                deviceId: connectionState.deviceId,
++                priority: ConnectionPriority.highPerformance);
++            log.d('BLE: requested high connection priority');
++          } catch (e) {
++            log.w('BLE: connection priority request failed: $e');
++          }
++
++          try {
++            final negotiated = await flutterReactiveBle.requestMtu(
++                deviceId: connectionState.deviceId, mtu: 517);
++            mtu = negotiated;
++            log.d('BLE: MTU negotiated = $negotiated');
++          } catch (e) {
++            log.w('BLE: MTU request failed: $e');
++          }
++
+           try {
+             await flutterReactiveBle.writeCharacteristicWithResponse(
+                 rxCharacteristic!,
+@@ -297,8 +322,14 @@ class BLESerial extends AbstractSerial {
+           firmwareCharacteristic!,
+           value: command);
+     } else {
+-      await flutterReactiveBle
+-          .writeCharacteristicWithResponse(rxCharacteristic!, value: command);
++      // 按协商后的 MTU 分包，避免大帧（写块/压缩数据）在默认 MTU 下写入失败。
++      // 单包上限 = MTU - 3（ATT 头）。
++      final chunkSize = (mtu - 3).clamp(20, 512);
++      for (var offset = 0; offset < command.length; offset += chunkSize) {
++        final end = (offset + chunkSize).clamp(0, command.length);
++        await flutterReactiveBle.writeCharacteristicWithResponse(
++            rxCharacteristic!, value: command.sublist(offset, end));
++      }
+     }
+ 
+     return true;

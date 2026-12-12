@@ -1,0 +1,735 @@
+diff --git a/lib/gui/menu/tools/quick_recovery.dart b/lib/gui/menu/tools/quick_recovery.dart
+index 586df50..690b58b 100644
+--- a/lib/gui/menu/tools/quick_recovery.dart
++++ b/lib/gui/menu/tools/quick_recovery.dart
+@@ -39,15 +39,47 @@ class _QuickRecoveryPageState extends State<QuickRecoveryPage> {
+   CardData? card;
+   bool busy = false;
+ 
++  /// 勾选后不跑字典，直接进入攻击梯度（darkside / nested / hardnested）
++  bool skipDictionary = false;
++
++  DateTime? startedAt;
++  Timer? ticker;
++  Duration elapsed = Duration.zero;
++
+   @override
+   void dispose() {
++    ticker?.cancel();
+     recovery?.operation.cancel();
+     WakelockPlus.disable();
+     super.dispose();
+   }
+ 
++  void _startTicker() {
++    ticker?.cancel();
++    startedAt = DateTime.now();
++    elapsed = Duration.zero;
++    ticker = Timer.periodic(const Duration(seconds: 1), (_) {
++      if (!mounted || startedAt == null) return;
++      setState(() => elapsed = DateTime.now().difference(startedAt!));
++    });
++  }
++
++  void _stopTicker() {
++    ticker?.cancel();
++    ticker = null;
++    if (startedAt != null) {
++      elapsed = DateTime.now().difference(startedAt!);
++    }
++  }
++
++  bool get _zh =>
++      Localizations.localeOf(context).languageCode.toLowerCase().startsWith('zh');
++
++  String _t(String zh, String en) => _zh ? zh : en;
++
+   void _fail(String message) {
+     if (!mounted) return;
++    _stopTicker();
+     setState(() {
+       error = message;
+       step = QuickRecoveryStep.idle;
+@@ -69,6 +101,7 @@ class _QuickRecoveryPageState extends State<QuickRecoveryPage> {
+       type = MifareClassicType.none;
+       step = QuickRecoveryStep.scanning;
+     });
++    _startTicker();
+ 
+     if (communicator == null) {
+       _fail(localizations.device_required);
+@@ -122,41 +155,46 @@ class _QuickRecoveryPageState extends State<QuickRecoveryPage> {
+       if (!mounted) return;
+       setState(() {
+         recovery = rec;
+-        step = QuickRecoveryStep.checking;
++        step = skipDictionary
++            ? QuickRecoveryStep.recovering
++            : QuickRecoveryStep.checking;
+       });
+ 
+-      // 第一阶：字典
+-      await rec.checkKeys();
+-      if (rec.operation.wasCancelled) return _fail(localizations.cancelled);
+-      if (rec.allKeysExists) {
+-        await _dumpAndFinish(rec);
+-        return;
+-      }
+-
+-      // 需要深度破解，先问一句（hardnested 在蓝牙上可能很久）
+-      if (!mounted) return;
+-      final go = await showDialog<bool>(
+-        context: context,
+-        builder: (BuildContext context) => AlertDialog(
+-          title: Text(localizations.recover_keys),
+-          content: Text(localizations.recovery_deep_warning),
+-          actions: [
+-            TextButton(
+-              onPressed: () => Navigator.pop(context, false),
+-              child: Text(localizations.cancel),
+-            ),
+-            TextButton(
+-              onPressed: () => Navigator.pop(context, true),
+-              child: Text(localizations.ok),
+-            ),
+-          ],
+-        ),
+-      );
+-      if (go != true) {
+-        if (mounted) setState(() => step = QuickRecoveryStep.idle);
+-        WakelockPlus.disable();
+-        busy = false;
+-        return;
++      // 第一阶：字典（勾选“跳过字典”时直接进入攻击梯度）
++      if (!skipDictionary) {
++        await rec.checkKeys();
++        if (rec.operation.wasCancelled) return _fail(localizations.cancelled);
++        if (rec.allKeysExists) {
++          await _dumpAndFinish(rec);
++          return;
++        }
++
++        // 需要深度破解，先问一句（hardnested 在蓝牙上可能很久）
++        if (!mounted) return;
++        final go = await showDialog<bool>(
++          context: context,
++          builder: (BuildContext context) => AlertDialog(
++            title: Text(localizations.recover_keys),
++            content: Text(localizations.recovery_deep_warning),
++            actions: [
++              TextButton(
++                onPressed: () => Navigator.pop(context, false),
++                child: Text(localizations.cancel),
++              ),
++              TextButton(
++                onPressed: () => Navigator.pop(context, true),
++                child: Text(localizations.ok),
++              ),
++            ],
++          ),
++        );
++        if (go != true) {
++          if (mounted) setState(() => step = QuickRecoveryStep.idle);
++          _stopTicker();
++          WakelockPlus.disable();
++          busy = false;
++          return;
++        }
+       }
+ 
+       if (!mounted) return;
+@@ -166,7 +204,11 @@ class _QuickRecoveryPageState extends State<QuickRecoveryPage> {
+       await rec.recoverKeys();
+ 
+       if (rec.operation.wasCancelled) return _fail(localizations.cancelled);
+-      if (rec.error.isNotEmpty) return _fail(rec.error);
++      if (rec.error.isNotEmpty) {
++        return _fail(skipDictionary
++            ? '${rec.error}\n${_t('已跳过字典：若攻击拿不到密钥，请取消勾选后先跑一遍字典。', 'Dictionary skipped: if attacks cannot recover keys, uncheck and run the dictionary first.')}'
++            : rec.error);
++      }
+ 
+       await _dumpAndFinish(rec);
+     } catch (e) {
+@@ -184,6 +226,7 @@ class _QuickRecoveryPageState extends State<QuickRecoveryPage> {
+       // 读数据失败不影响密钥结果展示
+     }
+     if (!mounted) return;
++    _stopTicker();
+     setState(() {
+       step = QuickRecoveryStep.done;
+       busy = false;
+@@ -241,13 +284,60 @@ class _QuickRecoveryPageState extends State<QuickRecoveryPage> {
+         .showSnackBar(SnackBar(content: Text(localizations.save)));
+   }
+ 
+-  double? get _progress {
++  /// 跨阶段总进度：扫描 3% → 字典 8–35% → 攻击 35–90% → 读卡 90–100%
++  double get _overallProgress {
+     final rec = recovery;
+-    if (rec == null) return null;
+-    if (rec.keyCheckProgress != null) return rec.keyCheckProgress;
+-    if (rec.hardnestedProgress != null) return rec.hardnestedProgress;
+-    if (rec.dumpProgress > 0) return rec.dumpProgress;
+-    return null;
++    switch (step) {
++      case QuickRecoveryStep.scanning:
++        return 0.03;
++      case QuickRecoveryStep.checking:
++        final total = mfClassicGetSectorCount(type) * 2;
++        final done = rec == null
++            ? 0
++            : rec.checkMarks
++                .where((m) =>
++                    m == ChameleonKeyCheckmark.found ||
++                    m == ChameleonKeyCheckmark.disabled)
++                .length;
++        final ratio = total > 0 ? done / total : (rec?.keyCheckProgress ?? 0);
++        return 0.08 + 0.27 * ratio.clamp(0.0, 1.0).toDouble();
++      case QuickRecoveryStep.recovering:
++        final p = rec?.hardnestedProgress ?? rec?.recoveryProgress ?? 0;
++        return 0.35 + 0.55 * p.clamp(0.0, 1.0).toDouble();
++      case QuickRecoveryStep.dumping:
++        return 0.90 + 0.10 * (rec?.dumpProgress ?? 0);
++      case QuickRecoveryStep.done:
++        return 1;
++      default:
++        return 0;
++    }
++  }
++
++  String get _elapsedLabel {
++    final total = elapsed.inSeconds;
++    final minutes = (total ~/ 60).toString().padLeft(2, '0');
++    final seconds = (total % 60).toString().padLeft(2, '0');
++    return '${_t('已用时', 'Elapsed')} $minutes:$seconds';
++  }
++
++  String _phaseTitle() {
++    switch (step) {
++      case QuickRecoveryStep.scanning:
++        return _t('第 1/4 步 · 扫描卡片', 'Step 1/4 · Scanning card');
++      case QuickRecoveryStep.checking:
++        return _t('第 2/4 步 · 字典校验', 'Step 2/4 · Dictionary check');
++      case QuickRecoveryStep.recovering:
++        return skipDictionary
++            ? _t('第 3/4 步 · 攻击恢复（已跳过字典）',
++                'Step 3/4 · Attack recovery (dictionary skipped)')
++            : _t('第 3/4 步 · 攻击恢复', 'Step 3/4 · Attack recovery');
++      case QuickRecoveryStep.dumping:
++        return _t('第 4/4 步 · 读取卡片', 'Step 4/4 · Dumping card');
++      case QuickRecoveryStep.done:
++        return _t('完成', 'Done');
++      default:
++        return '';
++    }
+   }
+ 
+   bool get _running => [
+@@ -279,6 +369,24 @@ class _QuickRecoveryPageState extends State<QuickRecoveryPage> {
+     );
+   }
+ 
++  /// 正在执行的动作：优先用恢复引擎的细粒度详情，否则给阶段默认文案
++  String get _detailText {
++    final detail = recovery?.detail ?? '';
++    if (detail.isNotEmpty) return detail;
++    switch (step) {
++      case QuickRecoveryStep.scanning:
++        return _t('正在切换读卡模式，等待卡片靠近…', 'Switching to reader mode, waiting for card…');
++      case QuickRecoveryStep.checking:
++        return _t('正在准备字典密钥…', 'Preparing dictionary keys…');
++      case QuickRecoveryStep.recovering:
++        return _t('正在检测卡片并选择攻击方式…', 'Detecting card and choosing attack…');
++      case QuickRecoveryStep.dumping:
++        return _t('正在读取卡片数据…', 'Reading card data…');
++      default:
++        return '';
++    }
++  }
++
+   String _stepLabel(AppLocalizations localizations) {
+     if (recovery != null && recovery!.state.isNotEmpty) return recovery!.state;
+     switch (step) {
+@@ -324,7 +432,24 @@ class _QuickRecoveryPageState extends State<QuickRecoveryPage> {
+                   '${localizations.keys}: $found / ${mfClassicGetSectorCount(type) * 2}',
+                   textAlign: TextAlign.center,
+                 ),
+-                const SizedBox(height: 24),
++                const SizedBox(height: 16),
++                CheckboxListTile(
++                  value: skipDictionary,
++                  onChanged: busy
++                      ? null
++                      : (value) =>
++                          setState(() => skipDictionary = value ?? false),
++                  controlAffinity: ListTileControlAffinity.leading,
++                  contentPadding: EdgeInsets.zero,
++                  title: Text(_t('跳过字典，直接攻击', 'Skip dictionary, attack directly')),
++                  subtitle: Text(
++                    _t(
++                      '不跑字典，直接 darkside / nested / hardnested；安全卡可能拿不到密钥。',
++                      'Skip dictionary and go straight to darkside / nested / hardnested. Secure cards may fail.',
++                    ),
++                  ),
++                ),
++                const SizedBox(height: 16),
+                 ElevatedButton.icon(
+                   onPressed: busy ? null : _start,
+                   icon: const Icon(Icons.play_arrow),
+@@ -337,16 +462,57 @@ class _QuickRecoveryPageState extends State<QuickRecoveryPage> {
+                   child: Padding(
+                     padding: const EdgeInsets.all(12),
+                     child: Column(
++                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                       children: [
+-                        Text(_stepLabel(localizations),
+-                            textAlign: TextAlign.center),
++                        Row(
++                          children: [
++                            Expanded(
++                              child: Text(
++                                _phaseTitle(),
++                                style: const TextStyle(
++                                    fontWeight: FontWeight.bold),
++                              ),
++                            ),
++                            Text('${(_overallProgress * 100).round()}%'),
++                          ],
++                        ),
+                         const SizedBox(height: 8),
+-                        if (_progress != null)
+-                          LinearProgressIndicator(value: _progress),
++                        ClipRRect(
++                          borderRadius: BorderRadius.circular(4),
++                          child: LinearProgressIndicator(
++                            value:
++                                _overallProgress.clamp(0.0, 1.0).toDouble(),
++                            minHeight: 10,
++                          ),
++                        ),
++                        const SizedBox(height: 10),
++                        Text(_stepLabel(localizations)),
++                        if (_detailText.isNotEmpty) ...[
++                          const SizedBox(height: 4),
++                          Text(
++                            _detailText,
++                            style: TextStyle(
++                              fontSize: 12,
++                              color: Theme.of(context)
++                                  .colorScheme
++                                  .onSurfaceVariant,
++                            ),
++                          ),
++                        ],
+                         const SizedBox(height: 8),
+-                        Text(
+-                          '${localizations.keys}: $found / ${mfClassicGetSectorCount(type) * 2}',
+-                          style: const TextStyle(fontWeight: FontWeight.bold),
++                        Row(
++                          children: [
++                            const Icon(Icons.timer_outlined, size: 14),
++                            const SizedBox(width: 4),
++                            Text(_elapsedLabel,
++                                style: const TextStyle(fontSize: 12)),
++                            const Spacer(),
++                            Text(
++                              '${localizations.keys}: $found / ${mfClassicGetSectorCount(type) * 2}',
++                              style: const TextStyle(
++                                  fontWeight: FontWeight.bold, fontSize: 12),
++                            ),
++                          ],
+                         ),
+                       ],
+                     ),
+diff --git a/lib/helpers/mifare_classic/recovery.dart b/lib/helpers/mifare_classic/recovery.dart
+index e6b6f72..3bb4cc5 100644
+--- a/lib/helpers/mifare_classic/recovery.dart
++++ b/lib/helpers/mifare_classic/recovery.dart
+@@ -35,6 +35,12 @@ class MifareClassicRecovery {
+   late AppLocalizations localizations;
+   String error;
+   String state;
++
++  /// 当前正在执行的动作（比 state 更细，例如“扇区 3/16 · B：采集随机数”）
++  String detail;
++
++  /// 攻击阶段整体进度（0..1，按扇区与 A/B 密钥推进）
++  double recoveryProgress;
+   bool allKeysExists;
+   List<Dictionary> dictionaries;
+   Dictionary? selectedDictionary;
+@@ -54,6 +60,8 @@ class MifareClassicRecovery {
+       required this.localizations,
+       this.error = '',
+       this.state = '',
++      this.detail = '',
++      this.recoveryProgress = 0,
+       this.allKeysExists = false,
+       this.dictionaries = const [],
+       this.dumpProgress = 0,
+@@ -70,9 +78,19 @@ class MifareClassicRecovery {
+     initializeEV1();
+   }
+ 
++  bool get _zh => localizations.localeName.toLowerCase().startsWith('zh');
++
++  /// 轻量双语文案：详情行只用于过程展示，不参与排版断言
++  String _t(String zh, String en) => _zh ? zh : en;
++
+   Future<bool> checkKeysOnSector(
+       List<Uint8List> keys, int keyType, int sector) async {
+     state = localizations.checking_keys(keys.length);
++    final keyLabel = keyType == 0 ? 'A' : 'B';
++    detail = _t(
++      '校验扇区 ${sector + 1} 的 $keyLabel 密钥（${keys.length} 个候选）',
++      'Checking sector ${sector + 1} key $keyLabel (${keys.length} candidates)',
++    );
+     Uint8List? key;
+     keyCheckProgress = null;
+     int chunkSize =
+@@ -165,6 +183,10 @@ class MifareClassicRecovery {
+         appState.connector!.connectionType == ConnectionType.ble ? 32 : 64;
+     state = localizations.checking_keys(keys.length);
+     keyCheckProgress = 0;
++    detail = _t(
++      '批量校验密钥：0 / ${keys.length}',
++      'Batch checking keys: 0 / ${keys.length}',
++    );
+     update();
+     try {
+       var checked = 0;
+@@ -185,6 +207,12 @@ class MifareClassicRecovery {
+           }
+         }
+         if (!pending) break;
++        final upTo = (checked + chunk.length).clamp(0, keys.length);
++        detail = _t(
++          '批量校验密钥：${checked + 1}–$upTo / ${keys.length}',
++          'Batch checking keys: ${checked + 1}–$upTo / ${keys.length}',
++        );
++        update();
+         final found =
+             await operation.wait(appState.communicator!.mf1CheckKeysOfSectors(
+           mask,
+@@ -256,6 +284,8 @@ class MifareClassicRecovery {
+ 
+   void _clearCancelledProgress() {
+     state = '';
++    detail = '';
++    recoveryProgress = 0;
+     error = '';
+     dumpProgress = 0;
+     hardnestedProgress = null;
+@@ -275,6 +305,10 @@ class MifareClassicRecovery {
+   Future<void> _checkKeys({bool skipDefaultDictionary = false}) async {
+     initializeEV1();
+ 
++    state = localizations.check_keys_dict;
++    detail = _t('准备字典密钥列表…', 'Preparing dictionary keys…');
++    update();
++
+     final keyList = [
+       ...selectedDictionary!.keys,
+       if (!skipDefaultDictionary) ...gMifareClassicKeys,
+@@ -311,6 +345,7 @@ class MifareClassicRecovery {
+     }
+ 
+     state = "";
++    detail = "";
+     update();
+   }
+ 
+@@ -319,12 +354,22 @@ class MifareClassicRecovery {
+ 
+   Future<void> _recoverKeys() async {
+     state = localizations.checking_card_info;
++    detail = _t('读取卡片信息，检测后门与 PRNG 类型…',
++        'Reading card info, detecting backdoor and PRNG…');
++    recoveryProgress = 0;
+     update();
+ 
+     error = "";
+     bool hasKey = false;
+     bool hasBackdoor =
+         await operation.wait(mfClassicHasBackdoor(appState.communicator!));
++    detail = _t(
++      hasBackdoor ? '检测到后门，读取静态加密数据…' : '未检测到后门，准备 darkside…',
++      hasBackdoor
++          ? 'Backdoor detected, reading static encrypted data…'
++          : 'No backdoor, preparing darkside…',
++    );
++    update();
+     (int, NestedNonces, NestedNonces, Uint8List)? backdoorInfo;
+     if (hasBackdoor) {
+       backdoorInfo = await operation.wait(appState.communicator!
+@@ -362,6 +407,7 @@ class MifareClassicRecovery {
+ 
+     if (!hasKey && !isStaticEncrypted && prng != NTLevel.static) {
+       state = localizations.checking_or_running_darkside;
++      detail = _t('Darkside：探测卡片是否可被攻击…', 'Darkside: probing card…');
+       update();
+ 
+       try {
+@@ -383,6 +429,11 @@ class MifareClassicRecovery {
+         update();
+ 
+         for (var tries = 0; tries < 5 && !found; tries++) {
++          detail = _t(
++            'Darkside：第 ${tries + 1}/5 次恢复…',
++            'Darkside: attempt ${tries + 1}/5…',
++          );
++          update();
+           darkside.items.add(DarksideItemDart(
+               nt1: data.nt1,
+               ks1: data.ks1,
+@@ -419,6 +470,7 @@ class MifareClassicRecovery {
+ 
+     if (!hasKey && hasBackdoor && prng == NTLevel.weak && !isStaticEncrypted) {
+       state = localizations.backdoor_recovery_of_non_static_encrypted;
++      detail = _t('后门攻击：采集嵌套数据恢复密钥…', 'Backdoor: recovering key…');
+       setCheckingSector(0, 0);
+ 
+       for (var i = 0; i < 3; i++) {
+@@ -484,6 +536,7 @@ class MifareClassicRecovery {
+     if (validKeyType == -1 && prng != NTLevel.backdoor) {
+       error = localizations.recovery_error_no_keys_darkside;
+       state = "";
++      detail = "";
+       return;
+     }
+ 
+@@ -511,6 +564,13 @@ class MifareClassicRecovery {
+               attackType = "";
+           }
+ 
++          final totalSectors = mfClassicGetSectorCount(mifareClassicType,
++              isEV1: isMifareClassicEV1);
++          recoveryProgress = (sector * 2 + keyType) / (totalSectors * 2);
++          detail = _t(
++            '扇区 ${sector + 1}/$totalSectors · ${keyType == 0 ? "A" : "B"}：$attackType',
++            'Sector ${sector + 1}/$totalSectors key ${keyType == 0 ? "A" : "B"}: $attackType',
++          );
+           state = localizations.collecting_nonces(attackType);
+           setCheckingSector(sector, keyType);
+ 
+@@ -558,6 +618,9 @@ class MifareClassicRecovery {
+                     'Hardnested: reusing cached nonces for $uidHex/$sector/$keyType');
+                 hardnestedBlob = cached;
+                 state = localizations.recovering_key(attackType);
++                detail = _t('Hardnested：命中已缓存 nonces，直接计算密钥…',
++                    'Hardnested: using cached nonces, computing key…');
++                update();
+               } else {
+                 var result = await operation.wait(collectHardnestedNonces(
+                     validKeyBlock,
+@@ -591,6 +654,7 @@ class MifareClassicRecovery {
+             }
+ 
+             state = localizations.recovering_key(attackType);
++            detail = _t('$attackType：正在计算密钥…', '$attackType: computing key…');
+             update();
+ 
+             if (attack == NTLevel.weak) {
+@@ -620,6 +684,9 @@ class MifareClassicRecovery {
+               keys = await operation
+                   .wait(recovery.staticNested(nested, operation: operation));
+             } else if (attack == NTLevel.hard) {
++              detail = _t('Hardnested：正在计算密钥（CPU，可能较久）…',
++                  'Hardnested: computing key (CPU, may take a while)…');
++              update();
+               var nested = HardNestedDart(
+                   nonces:
+                       hardnestedBlob ?? nonces!.getHardNested(distance!.uid));
+@@ -709,6 +776,8 @@ class MifareClassicRecovery {
+     }
+ 
+     state = "";
++    detail = "";
++    recoveryProgress = 1;
+     allKeysExists = true;
+     for (var sector = 0;
+         sector <
+@@ -730,6 +799,8 @@ class MifareClassicRecovery {
+ 
+   Future<void> _dumpData() async {
+     cardData = List.generate(256, (_) => Uint8List(0));
++    final totalSectors = mfClassicGetSectorCount(mifareClassicType,
++        isEV1: isMifareClassicEV1);
+ 
+     for (var sector = 0;
+         sector <
+@@ -740,6 +811,10 @@ class MifareClassicRecovery {
+           block < mfClassicGetBlockCountBySector(sector);
+           block++) {
+         for (var keyType = 0; keyType < 2; keyType++) {
++          detail = _t(
++            '读取扇区 ${sector + 1}/$totalSectors · 块 $block（${keyType == 0 ? "A" : "B"} 密钥）',
++            'Reading sector ${sector + 1}/$totalSectors block $block (key ${keyType == 0 ? "A" : "B"})',
++          );
+           appState.log!
+               .d("Dumping sector $sector, block $block with key $keyType");
+ 
+@@ -809,6 +884,10 @@ class MifareClassicRecovery {
+       hardnestedProgress = info[1] / 256;
+       state = localizations.hardnested_collecting_nonces(
+           (hardnestedProgress! * 256).toInt().toString());
++      detail = _t(
++        'Hardnested：采集 nonces ${(hardnestedProgress! * 256).toInt()}/256',
++        'Hardnested: collecting nonces ${(hardnestedProgress! * 256).toInt()}/256',
++      );
+       update();
+       if (info[1] == 256) {
+         if ([
+diff --git a/test/goldens/quick_recovery_idle.png b/test/goldens/quick_recovery_idle.png
+index 902afcb598899bde730a1c31cb43c8a24dea2d58..d4e79bffa8eb3def8d9f8f91b5b5e68361d0e4da 100644
+GIT binary patch
+literal 6470
+zcmeI1c~sM9*2jaO)CI9Jl_f0BVU#X|P%%V6K&90>8c-0ZU=onZk{FQ2uq2QGwor>;
+zEmo8*IFvO&KnQyh1QiPswuC?ei7Xn(LO@7>EaVMN&#9fU_U(Jlob&$C{PX0O=l8qk
+zdG7t(@4e42*G_vLH`rpf1pojTocQb$Zva3i901VW{mv%sFWaM6)Y?H0ee}fHceI~`
+zcfR;Wd#!`^K7JHX%`l$@08Hjjd~)P$T%KeccZ)4c6fA%z_aKJEXQs9xPCW#K8GRE;
+zaSURXy_;d5bSxt%vLqBIo<n5hf*jABS-AbstaZFMnj+hIZ7;;YzA)vQW!vGLJ0_r<
+zl<d5?a)+Q<C$2AIN2n%z&%ti{r&6#3+0^m|`e53?DjrXiI^_x4Ru|N3G;7C7iSR?f
+z<R$P35b#X0`M}}#lQ+Gyryp=n&usUt!@6JX3{N_}!C=Qf3U!XYd6ElmX>VIy%&E(Y
+z3_V3W<Lj%b4~4kSx2p}RFeAZf?73EnyhP*39NyUAYHg-&Ut6XT=r1IpM)Y_E+t-(J
+z;dysXf~wY_iZac31d0@ofYpun8uryl7Ix_$E=%Q4ntTRdeMw}$n`SjYl0vbX!4`3M
+zPulaA_J-ikHe&l?>8)&nOv54<m^X+va5qIo1Kz%9Gw;})4EP9)9w#1vB}$_TaFHX`
+zTQ31q&lXClQkd4pwsjldY7T`bp?=u>D>qb3^oXmeikuf>y(DnN%7@zlinPXqfZuS<
+zTmAO`aT1|?zyoyh?>Y#!%XcXrHAcFiY8u<^!&2Uc1h`_yUnM0sCa`D&kMv)=>$j=-
+zFYTUdDBo0AA$)olt&iKfqf75?;J!lNObh|c`|bTb$p1^r{l#pVB$v{U<I~|}nv_E#
+zmzxfST~cA?#m4LmFu(rMl&3~4K*%>5qf}U)Djp+m7Ay%tgvBK?cn$xk`v=hKN(c@!
+z_PvWSyQww=jF*@bx||{l(BjdCn9L0OBf4K9IC{{iMWZmEK*fpCA+NjwymySIyrulL
+z(fPPw#ymd+&ZxCJ^+o{z$@aGbqiE%Q*>{%Y|6H8I;%?$%!-zOfvYj*k7Fv84J$6XY
+z6wmE&l7FoQf%%OAvbALs&Ir)<Z)x;zT;yO$;J`kIXZS8B`K6k^o5}0IT};_NVS1Sn
+zU6yC9`x}Am5g(1)H1@)&s~313{l&98T8)a|``5$o8~t$=`#BQv(=7XXts=qPk4F5I
+zpN<?GsRh#KB-Xj>NuTp^;<4Ubce2-w^Vq2s+Kecq7_W_h^2%7l<;*YkYn{CRh+&8;
+z<gzQ|>r#Ro4N|70^W+*-@0INb9={pI9&u`IU7u^I7x?qBxJ3wNsuwKlDM;cu{L7ff
+z)Z<LaqAfl0y;Sqp7|j@|X&@nMz&h=LcYjlte_`v7D*79rWXi8nlkZ*lnMkHc3jb0t
+zX$FoFKPLNEo<Em$!@YssMO+*0V~Mx!yPp=^qCaD>9tWc(KhEIa>WhC8N=j-Wve1^g
+zw23<XnQOl(6wjS!s_H?ph1C3Y)Fwn1B*80U9qa`y5}*s6oa*WaJUu|v#kWe*&m}D3
+zb8kDyUB@DS{<01HU{MJLGQJ|a=zrd~=e8YxGCFIoXC*n0z<W$KuD7ccRnzbJlbgdI
+zv}MrYt4tpZqZuw_MYGSVWo9m+Pal)hx}D^oMlFwwZ+0kQ8@}k}3#UBuKBmsibgo+x
+z54i!IV&2!LkH-8`FOdSlXzJYh*YoI9f8af(UQ@X(q}o+IEsgk6;`ThUqO`oGl&Err
+z7<tT^2RE(9`#&q~^Zl(=HJ4Uj!uU@Ipzs?a3B+a`8ml%)Y_TW2pKrY_cAbg6GccjZ
+zwj{T8Hsqvshms-Nl8~<Jvx_k8dOI3Ae&Md{UEpvG#z4Lo5J%EcAMen&3h?98Fp<>x
+z$@D~LJdwIw?L`pQE1ulT%AtXi4(KX&b&W~Kh6M-xeb?^+ExR;=FkXQ2O;=LzbE^W9
+zSyLXeyWSMY2AIsLthIRuuDFyOHj0A5`)Y3r+GMhrm&b?^?_7QG%NpK_VwsNm@0p4G
+z#R9C>x>6OtC8|=V#@3{Nv!ec-1Co5ENRgm&!%3l~y*Z;ySDhctv@_Oeo-YslB?<QO
+z)X}8VYd3ei-m`Q&Y;J6K*bMG-isS+Npy&H(HPx+asW6MWS+tSAo9t{pdM+D_83Xwf
+zsE;#E>lQ>jURb|+^gF7$&Mji{p`v?LfKqXsXy+V=gosy?l&aI8xMA$9mk-p->##JU
+zLgc0si8z^s^fC(a$|9k~Tz&&?oz(wqpt>){*aNUQk7KcHD8Yjq_1y^b{_`HCD(E`R
+zQed9jr}a^{o`E_%fXnRVeKn9(8}fK*_4WkKvavbWt>K}Q-0C$|JCvo}=&v)VJL5xY
+zebpgdgD1hSR?6GL?QrN%dR;bN>)+0YHon*Jby%T}(>kFEmg|Z7e-_Qx?EYTU_)0|}
+zt_#yfm}S>kc3q#FPkw$rYhbi?flVUQoJY92sn?(}qs0M%0fc1|g>vi$kDlrBqDj$C
+zP_+j|MHT%E;^B1qnnFZbN-n0%Gvo+36NX${B_cV@2vD%<D+J2ax2mcNgkZv098N&%
+z+<j3H%E%-X7BBljI5Sh04O4WjkC}{Y;R4(ZwsqIOvhi4MRSD#-pHFE$D>%*4j~nG4
+zhZYxZR4C}pv`{$qjHIS>J1CK}ndMkqwHI=z{#d5DlL=R+OeSKpJ$fuF<)2C@g^94L
+zz{cuO_~q!tiAA`{E%mmzLg^jCarNp(0sF~KYb0Y&HhZB9V)`Uoe}>{Bg`G8KtRbk{
+zy<kSQGuMW^%=_6^HHYahyFUUgI+P9<-Ea-4vupd&)AeE~sxhBXq<0@RQgbg-!$V<y
+z${StZZHweK7s-a|zp!QNd@${xb*a9WbD4asuGmt!Y6KE7haQ@m>}=phw&q}j5wi3&
+zE3&IRF4p4EY$5i=XxOG{iZU?;me4n;P!aQBY?#`egc8=TC47*CU%nb2%Oq%C8jEhz
+z*J3PW14RlMMFHwZSLgXGas_N#FfX8J88{BN)3q-wz`vNyk<I!bhs*1PZRkExBYU=S
+z*>qpabVq>tWe<jLnEkDTePtU#v&>d6yM6wVUv*i!;OU(9w(PAcno=zt{@!ZbXL(Fk
+z#0gefD5mxRHnCiI3z>=@<XS~$u5+{7e6r#2Pc{W(OYCq(pt+$&HKCX;bvtJ`raUd7
+zDd&36o9$-w*wN1)PY~BA)=+%1uKSfBA9kcL(A*;50@GdTBWy)${PL1f9hNxp8GiF>
+zgW{o$S7o*{3?bw|43>-;hl&_0D${kphVI+CLz1Msz0%!HeO)nB$G9YHf#A|ZW_3@B
+z>Ika4Sk+A%WS2$krN`d`JRT#-R6l+51GE=BResLW#0ki`x(K5sf|JrqbpK@aj<BHI
+z`XNsjR$jUtxsI_K1qrPCAh`gi98*yFxUl@CYcDh(?QK6DJ!s=u&BiMO#^qFQ&V5*C
+zRCJ{lC^>MM)-p?uD(`grGS0_wqy5?O#iBi!VWOHHu&~n22~K;w&ml4{C6Zo8<*hPe
+zzjZk5Yk^*x=0ud{BPO6*fiThp(07+zb1SFBGb+w{n*~9BSBjE-Y=alNvnH~-mU{5J
+zAzbDxWxC)Irla1-ETD8^Gj;%)j>s`QvSB1#n^+k3WUCph^xkI0H5+1?0ThavKSCIp
+zKNjS(Y!_cK*Ce~CJxqb4oGwmDiMSYu`jOa5E^M-6tbHzV!8WF5lB!mKU(-Lm<g(pu
+z#t=C!5+NRSzo$L#HMx<8P8UjPf;mL)pr7@z>)~IRrk2g!!@3X_vwMWKX>gMo*CQ$K
+zS|4LFr?|qoJ+X$cLMxnjz<K&RL-2jQrLt114X%&qr4f|U**0=l;>@!|;bIt7-Mcx^
+zA>Sb(A-qFJ_Qcv98J>~Ky9%RVeJS<zj`cc86J^E46u&AMtKZCEBUUD4u{eW+{hI)(
+zMZ>pm2T-vX52UuER6J<q$*eZTrp%pZowLQ|6za4fBO=OKc7~IB)TvCDVLDAtHb4P_
+znuLh?&ZEFBS9%I;S)-$)uPiYb3<PT4_F3w_I%VVGSmwybAwZ7aB~Q4WSL@X9acpAI
+zNrz0Fc*0n5W$U3%|FE#*M++hS+z;9Eju!@NdgFuM79?jg4xlZ+)8@wP5Nbe~$&)}D
+z@ypB6EQudF&ZDa$6M?dLc-U(Gp00?dl#-n5;=Ok4ChmT4TRmM$fOnZ=PI({?EG4V$
+z+E$K2R<16{1{X;Qmip~<kx*DMoXCTExhY5-BomgX4KC@Rd=y7C10l}3s_KZ2_qVmz
+zyqxdD2Po%SqdcOkLlZ2QqPxufwSpOb#WX26<Uz+q%-F|Wpf=B`WH<Q~i*^~`3Dhy!
+z$1!G*Lu~Z*6f@R0sxhKrmaZX>KOYK6ZPB-EqvMra{_xG?=A-ig2Kw0PCpR&(VkeMt
+zFx`x|t^IWD#3N(o57|&(E{c5_1~k0l%X;b)I-CR2oRy?=a%;`ozhlzMsId6w8rHfP
+z+>+(&oT;cF?NbIo_Y3|RK*uN6-PSYNKTL+hjp5i}sFR?gq-wPOa3dsw1dZVpSF1SB
+zdjoa`J!yK0%w{vBBh7AjaaV3bs7LJ1m}Lnts><D2{GIcByL;IOR>Z-l#X1+pDJu-c
+zFh<jQ+ZM`WVt_4K^OC<O21Vo_68(q`pS^+PFN?X_8z&EGIu=0-H6Dlud<y%ad(H@x
+zk}KcU1<X7s{zjpAk6-5F<x)Ic4dsfT>s+XWwl;X)jrUGm1hO4n87wQKB_Itu;4fS?
+zhL>p;tAL7-_@pDt#J)pCa-3ATe*RnTQ9y`=e0#xU4?;7bWS_}$4?qrA&XTirOfGA`
+zlo#zK)XS}?1p1?91v&-asgkc^);7Ycxq>xR2GFJ29loWI@2Z%w6QaWsN~)Wdx^sAr
+zR5+Z(*M<7ZdTj9LY<g9n^fpg_t4+sYzMX!*9mkl$_P0AorxBEV){0@KbeSz`Y&_@)
+zTDv+Wl3J~tu!YNm^0Ax`+zS3;;*FOtrXhz*y{fG22xa&d@r2Gbv;k9(T3%X!ub{2C
+zGs-neJB_y>akdAubkhp>suF5<cLplU_(%k$Ym}H?HvOEothg4E-Jd1nJHNNuSFSxI
+zk+g0L9O8tY<=$#=zA|_mp#|q^twqv$z-<H9PE+g<<khYC(=O6Bw3-Fh_**1S4_v)Z
+zJhJtQS{V|IS7lkTRT~!(YaOesW`r*!*STu%b>itN+oB4Jw$aGokOBe&wS_dsq7t>C
+z^XW%qnzx08g>3Mo=5y`H8d&vqUF+#WYLV9ph4)aYCpiK&B<f5{h&yd10GB1t%~|=W
+zJZxKVXIzzH2dxC0)7BgyfvOOau2Nlt?u=mAP}0S|+Xz&Ix)EMgCF3pA$ezv<KXRmr
+zN&~sv@!Ks20Cb1l{?ULM+3z({|EpJXZ#>BT`Q)FzedF7mKhVbi$<Ut+{c(oWgioCB
+XK%L&R9o7C30yy!h=O@)igHrwnpeq4f
+
+literal 5801
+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
+

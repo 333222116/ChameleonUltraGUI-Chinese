@@ -1,0 +1,83 @@
+diff --git a/lib/sharedprefsprovider.dart b/lib/sharedprefsprovider.dart
+index e4f468f..60d4263 100644
+--- a/lib/sharedprefsprovider.dart
++++ b/lib/sharedprefsprovider.dart
+@@ -405,6 +405,10 @@ class SharedPreferencesProvider extends ChangeNotifier {
+ 
+   late SharedPreferences _sharedPreferences;
+ 
++  // 解析缓存：卡片/字典的 JSON 解码是纯 CPU 开销，UI 每帧都可能取用
++  List<CardSave>? _cardsCache;
++  List<Dictionary>? _dictionariesCache;
++
+   /// Called after synced settings or data changed locally (see `lib/sync`).
+   VoidCallback? onLocalChange;
+ 
+@@ -412,6 +416,8 @@ class SharedPreferencesProvider extends ChangeNotifier {
+ 
+   Future<void> load() async {
+     _sharedPreferences = await SharedPreferences.getInstance();
++    _cardsCache = null;
++    _dictionariesCache = null;
+   }
+ 
+   /// Sync state holds device secrets; it never leaves via settings export.
+@@ -488,18 +494,24 @@ class SharedPreferencesProvider extends ChangeNotifier {
+   }
+ 
+   List<Dictionary> getDictionaries({int keyLength = 0}) {
+-    List<Dictionary> output = [];
+-    final data = _sharedPreferences.getStringList('dictionaries') ?? [];
+-    for (var dictionary in data) {
+-      Dictionary dict = Dictionary.fromJson(dictionary);
+-      if (keyLength == 0 || dict.keyLength == keyLength) {
+-        output.add(dict);
++    // 解析结果缓存：classic.dart 等页面在 build 里调它，若不缓存会每帧 JSON 解码
++    _dictionariesCache ??= () {
++      List<Dictionary> parsed = [];
++      final data = _sharedPreferences.getStringList('dictionaries') ?? [];
++      for (var dictionary in data) {
++        parsed.add(Dictionary.fromJson(dictionary));
+       }
+-    }
+-    return output;
++      return parsed;
++    }();
++
++    if (keyLength == 0) return List<Dictionary>.of(_dictionariesCache!);
++    return _dictionariesCache!
++        .where((dict) => dict.keyLength == keyLength)
++        .toList();
+   }
+ 
+   void setDictionaries(List<Dictionary> dictionaries) {
++    _dictionariesCache = null;
+     List<String> output = [];
+     for (var dictionary in dictionaries) {
+       if (dictionary.id != "") {
+@@ -525,15 +537,19 @@ class SharedPreferencesProvider extends ChangeNotifier {
+   }
+ 
+   List<CardSave> getCards() {
+-    List<CardSave> output = [];
+-    final data = _sharedPreferences.getStringList('cards') ?? [];
+-    for (var tag in data) {
+-      output.add(CardSave.fromJson(tag));
+-    }
+-    return output;
++    _cardsCache ??= () {
++      List<CardSave> parsed = [];
++      final data = _sharedPreferences.getStringList('cards') ?? [];
++      for (var tag in data) {
++        parsed.add(CardSave.fromJson(tag));
++      }
++      return parsed;
++    }();
++    return List<CardSave>.of(_cardsCache!);
+   }
+ 
+   void setCards(List<CardSave> cards) {
++    _cardsCache = null;
+     List<String> output = [];
+     for (var card in cards) {
+       output.add(card.toJson());
